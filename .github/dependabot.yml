@@ -1,0 +1,20 @@
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "daily"
+    commit-message:
+      prefix: "[gha] "
+    # No cooldown for our own actions: their releases are picked up at once
+    cooldown:
+      exclude:
+        - "flowdacity/*"
+
+  - package-ecosystem: "pip"
+    # requirements-workflows.txt, the tools used by the GitHub workflows
+    directory: "/"
+    schedule:
+      interval: "daily"
+    commit-message:
+      prefix: "[pip] "

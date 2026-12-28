@@ -1,0 +1,169 @@
+name: CI
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run the tests
+        run: python3 -m unittest discover -s tests -v
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Audit the action and the workflows
+        run: |
+          pipx install "$(grep '^zizmor==' requirements-workflows.txt)"
+          zizmor --format=github --offline .
+
+  preview:
+    # Updates a Dockerfile to the newest version of real repositories and shows the pull request body in the job summary.
+    # Nothing is pushed and no pull request is opened.
+    name: Preview (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: FreeSWITCH
+            repository: https://github.com/signalwire/freeswitch
+            version: v1.10.12
+            prefix: v
+            pattern: '[0-9]+\.[0-9]+\.[0-9]+'
+          - name: libks # publishes no releases
+            repository: https://github.com/signalwire/libks
+            version: v2.0.9
+            prefix: v
+            pattern: '[0-9]+\.[0-9]+\.[0-9]+'
+          - name: Kamailio
+            repository: https://github.com/kamailio/kamailio
+            version: 6.0.7
+            prefix: ''
+            pattern: '6\.0\.[0-9]+'
+          - name: RTPengine
+            repository: https://github.com/sipwise/rtpengine
+            version: mr13.5.1.33
+            prefix: mr
+            pattern: '[0-9]+(\.[0-9]+){3}'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Update a Dockerfile
+        env:
+          REPOSITORY: ${{ matrix.repository }}
+          DEP_NAME: ${{ matrix.name }}
+          VERSION: ${{ matrix.version }}
+          TAG_PREFIX: ${{ matrix.prefix }}
+          VERSION_PATTERN: ${{ matrix.pattern }}
+          VERSION_ARG: VERSION
+          DOCKERFILE: Dockerfile
+          SOURCE: auto
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "ARG VERSION=${VERSION}" > Dockerfile
+          git add Dockerfile
+          GITHUB_OUTPUT="${RUNNER_TEMP}/outputs" python3 scripts/update_dependency.py
+          cat "${RUNNER_TEMP}/outputs" >> "${GITHUB_STEP_SUMMARY}"
+          grep -q "^Bumps \[${DEP_NAME}\]" "${RUNNER_TEMP}/outputs"
+          grep -q "<summary>Commits</summary>" "${RUNNER_TEMP}/outputs"
+          ! grep -qx "ARG VERSION=${VERSION}" Dockerfile
+
+  action:
+    # Runs the action itself with a version that is newer than any upstream. It never opens a pull request.
+    name: Run the action
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Commit a Dockerfile
+        run: |
+          echo 'ARG SOFIA_VERSION="v999.0.0"' > Dockerfile
+          git add Dockerfile
+          git -c user.name=test -c user.email=test@example.com commit --quiet --message "Add a Dockerfile"
+
+      - name: Run the action
+        id: action
+        uses: ./ # zizmor: ignore[self-repository] The checkout above has this commit
+        with:
+          repository: https://github.com/freeswitch/sofia-sip
+          name: Sofia
+          labels: dependencies
+          branch: test/nothing-to-update
+
+      - name: Check the outputs
+        env:
+          UPDATED: ${{ steps.action.outputs.updated }}
+          LOCAL_VERSION: ${{ steps.action.outputs.local-version }}
+          UPSTREAM_VERSION: ${{ steps.action.outputs.upstream-version }}
+          RESULT: ${{ steps.action.outputs.result }}
+          CREATED: ${{ steps.action.outputs.pull-request-created }}
+        run: |
+          echo "${LOCAL_VERSION} ${UPSTREAM_VERSION} updated=${UPDATED} result=${RESULT} created=${CREATED}"
+          [ "${UPDATED}" = "false" ]
+          [ "${LOCAL_VERSION}" = "v999.0.0" ]
+          [[ "${UPSTREAM_VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [ "${RESULT}" = "up-to-date" ]
+          [ "${CREATED}" = "false" ]
+
+  # The one status check to require in a ruleset. A new job that must pass before a merge only has to be added to `needs`.
+  ci-passed:
+    name: CI passed
+    needs:
+      - test
+      - lint
+      - preview
+      - action
+    # Always run: a skipped job satisfies a required status check, so a failed job above must not skip this one.
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Check the results of the required jobs
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "${NEEDS}"
+          jq -e 'all(.[]; .result == "success")' <<< "${NEEDS}" > /dev/null

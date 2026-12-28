@@ -1,0 +1,137 @@
+name: Update dependency
+description: >
+  Checks upstream for a new version of a dependency and keeps one pull request
+  open that bumps the matching `ARG <NAME>_VERSION="vX.Y.Z"` line in the
+  Dockerfile. The calling job must check out the repository first and grant
+  `contents: write` and `pull-requests: write`.
+branding:
+  icon: arrow-up-circle
+  color: blue
+
+inputs:
+  repository:
+    description: "Upstream GitHub repository URL, e.g. https://github.com/freeswitch/sofia-sip"
+    required: true
+  name:
+    description: "Human readable dependency name, e.g. Sofia (used in titles and messages)"
+    required: true
+  labels:
+    description: "Labels for the pull request, comma separated, e.g. 'dependencies, sofia'. A label that cannot be added only produces a warning."
+    required: true
+  branch:
+    description: >
+      The one branch the pull request is made from, e.g. updater/sofia. It is the
+      same for every version: a newer version overwrites it and updates the open
+      pull request instead of opening another one, and the pull request is closed
+      once the Dockerfile on the base branch is up to date. Never push your own
+      commits to it.
+    required: true
+  version-arg:
+    description: "Name of the Dockerfile ARG to update. Defaults to the upper-cased name + _VERSION (Sofia -> SOFIA_VERSION)"
+    required: false
+    default: ""
+  dockerfile:
+    description: "Path of the Dockerfile to update, relative to the repository root"
+    required: false
+    default: "Dockerfile"
+  source:
+    description: >
+      Where to look for upstream versions: "release" (GitHub releases only),
+      "tags" (git tags only) or "auto" (releases, then tags if no release has a
+      version).
+    required: false
+    default: "auto"
+  tag-prefix:
+    description: "What the upstream version tags start with, e.g. 'v' for v1.2.3. Set it to '' if there is no prefix."
+    required: false
+    default: "v"
+  version-pattern:
+    description: >
+      Python regular expression for the rest of the version tags. Other tags, such
+      as pre-releases, are ignored. Use it for versions with another format, or to
+      stay on a release line, e.g. '6\.0\.[0-9]+'.
+    required: false
+    default: '[0-9]+\.[0-9]+\.[0-9]+'
+  api-token:
+    description: "Token used to query the GitHub API for upstream versions (avoids the low anonymous rate limit)."
+    required: false
+    default: ${{ github.token }}
+  token:
+    description: >
+      Token used to push the branch and open the pull request. The default
+      GITHUB_TOKEN works, but pull requests it creates do NOT trigger other
+      workflows, so CI will not run on them. Pass a GitHub App token (preferred)
+      or a fine-grained PAT limited to the calling repository if CI must run.
+    required: false
+    default: ${{ github.token }}
+  base-branch:
+    description: "Branch the pull request targets. Defaults to the branch the workflow runs on."
+    required: false
+    default: ${{ github.ref_name }}
+  commit-user-name:
+    description: >
+      Login of the account the commit is attributed to; it should be the account
+      `token` belongs to (`<app-slug>[bot]` for a GitHub App).
+    required: false
+    default: "github-actions[bot]"
+  commit-user-id:
+    description: "Numeric user ID of that account. Looked up if it is not given."
+    required: false
+    default: ""
+
+outputs:
+  updated:
+    description: "'true' if a newer upstream version was found"
+    value: ${{ steps.check.outputs.updated }}
+  local-version:
+    description: "Version currently pinned in the Dockerfile"
+    value: ${{ steps.check.outputs.local-version }}
+  upstream-version:
+    description: "Tag of the newest upstream version"
+    value: ${{ steps.check.outputs.upstream-version }}
+  upstream-url:
+    description: "URL of the newest upstream version"
+    value: ${{ steps.check.outputs.upstream-url }}
+  result:
+    description: "What happened to the pull request: created, updated, unchanged, declined, closed or up-to-date"
+    value: ${{ steps.cpr.outputs.result }}
+  pull-request-created:
+    description: "'true' if this run opened a pull request ('false' if, for example, it updated the open one)"
+    value: ${{ steps.cpr.outputs.created || 'false' }}
+  pull-request-url:
+    description: "URL of the pull request this run opened, updated, closed or left as it is (empty if there is none)"
+    value: ${{ steps.cpr.outputs.pull-request-url }}
+
+runs:
+  using: composite
+  steps:
+    # Changes the Dockerfile in the working tree if there is a newer version, and describes the pull request.
+    - name: Check for a newer version of ${{ inputs.name }}
+      id: check
+      shell: bash
+      env:
+        REPOSITORY: ${{ inputs.repository }}
+        DEP_NAME: ${{ inputs.name }}
+        VERSION_ARG: ${{ inputs.version-arg }}
+        DOCKERFILE: ${{ inputs.dockerfile }}
+        SOURCE: ${{ inputs.source }}
+        TAG_PREFIX: ${{ inputs.tag-prefix }}
+        VERSION_PATTERN: ${{ inputs.version-pattern }}
+        GH_TOKEN: ${{ inputs.api-token }}
+      run: python3 "${GITHUB_ACTION_PATH}/scripts/update_dependency.py"
+
+    # Runs even without an update, so that an obsolete pull request is closed.
+    - name: Create or update pull request
+      id: cpr
+      uses: flowdacity/create-pull-request@6630715ac505461cf48aca8dc036a387f288e6c6 # v1.0.0
+      with:
+        github-token: ${{ inputs.token }}
+        branch: ${{ inputs.branch }}
+        base-branch: ${{ inputs.base-branch }}
+        title: ${{ steps.check.outputs.title }}
+        body: ${{ steps.check.outputs.body }}
+        commit-message: ${{ steps.check.outputs.commit-message }}
+        files: ${{ inputs.dockerfile }}
+        labels: ${{ inputs.labels }}
+        commit-user-name: ${{ inputs.commit-user-name }}
+        commit-user-id: ${{ inputs.commit-user-id }}
